@@ -18,9 +18,11 @@ This CLI talks to the JSON API the patient website itself uses:
 - public reads (search, practitioner profile, open slots) need no login;
 - account reads (patients, appointments, documents) reuse the session of a
   signed-in Chromium browser (Chrome, Arc, Brave, Edge, Dia), whose cookie store
-  is decrypted with the macOS keychain key. That session is saved to
-  ~/.config/doctolib-cli/config.json; `doctolib auth-sync` pushes it to the
-  vault (`claudine-secret auth … doctolib`), so a machine without a browser uses it.
+  is decrypted with the macOS keychain key. Only the browser's Keycloak SSO cookies
+  are read: the CLI mints its own web session from them, so the browser stays
+  signed in. Session and SSO cookies are saved to ~/.config/doctolib-cli/config.json;
+  `doctolib auth-sync` pushes them to the vault (`claudine-secret auth … doctolib`),
+  so a machine without a browser uses them.
 
 Read-only: it never books or cancels. Downloading a document marks it as read
 on Doctolib, as opening it on the website does.
@@ -64,6 +66,10 @@ MAX_PAGES = 100
 WINDOW_DAYS = 15
 CACHE_DIR = Path.home() / ".cache" / "doctolib-cli"
 SESSION_COOKIE = "_doctolib_session"
+# The Keycloak single sign-on cookies of the patient realm. They outlive the web app's
+# `_doctolib_session` and mint a fresh one without user interaction.
+SSO_COOKIES = ("KEYCLOAK_IDENTITY", "KEYCLOAK_SESSION")
+SSO_PATH = "/authn/"
 CONFIG_PATH = Path.home() / ".config" / "doctolib-cli" / "config.json"
 
 # (label, browser root under $HOME, keychain service holding the cookie key)
@@ -134,7 +140,7 @@ def decrypt_cookie(encrypted: bytes, key: bytes, domain_hashed: bool) -> str | N
 
 
 def read_store(store: Path, host: str) -> tuple[list[tuple[str, bytes, str]], int, bool]:
-    """(rows of (name, encrypted, plain value), session last access, domain_hashed) for `host`.
+    """(rows of (name, encrypted, plain value), SSO cookie last access, domain_hashed) for `host`.
 
     Reads a copy: the live database is locked while the browser runs.
     """
@@ -149,13 +155,17 @@ def read_store(store: Path, host: str) -> tuple[list[tuple[str, bytes, str]], in
             con.close()
         except (OSError, sqlite3.Error):
             return [], 0, False
-    session = [r for r in rows if r[0] == SESSION_COOKIE]
+    session = [r for r in rows if r[0] == SSO_COOKIES[0]]
     last = max((r[3] for r in session), default=0)
     return [(n, bytes(e), v) for n, e, v, _ in rows], last, int(meta.get("version", 0) or 0) >= 24
 
 
 def browser_sessions(country: str, home: Path | None = None):
-    """Yield (source, cookie header) per browser profile holding a Doctolib session, most recent first."""
+    """Yield (source, SSO cookies) per browser profile signed in to Doctolib, most recent first.
+
+    Only the Keycloak SSO cookies leave the browser: the CLI mints its own web session from them,
+    so the browser's `_doctolib_session` is never sent and never disturbed.
+    """
     home = home or Path.home()
     host = urlparse(HOSTS[country]).netloc
     found = []
@@ -177,19 +187,42 @@ def browser_sessions(country: str, home: Path | None = None):
         if not key:
             log.warning("%s: no access to the %r keychain item", source, service)
             continue
-        jar = {}
+        sso = {}
         for name, enc, plain in rows:
-            value = plain or decrypt_cookie(enc, key, hashed)
-            if value:
-                jar[name] = value
-        if SESSION_COOKIE in jar:
-            yield source, "; ".join(f"{k}={v}" for k, v in sorted(jar.items()))
+            if name in SSO_COOKIES:
+                value = plain or decrypt_cookie(enc, key, hashed)
+                if value:
+                    sso[name] = value
+        if SSO_COOKIES[0] in sso:
+            yield source, sso
 
 
-def session_id(cookie: str) -> str | None:
-    """The `_doctolib_session` value inside a Cookie header: what identifies the session."""
-    m = re.search(rf"(?:^|;\s*){SESSION_COOKIE}=([^;]*)", cookie or "")
-    return m.group(1) if m else None
+def mint_session(base: str, sso: dict, session: requests.Session | None = None) -> tuple[dict, dict]:
+    """A new web session from SSO cookies: (cookies for path /, refreshed SSO cookies).
+
+    Walks the same redirects as the website's sign-in (account page → /auth/patient_xx →
+    Keycloak → callback); a live SSO cookie lets Keycloak answer without a login form.
+    """
+    s = session or requests.Session()
+    s.headers.update({"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml"})
+    host = urlparse(base).netloc
+    for name, value in sso.items():
+        s.cookies.set(name, value, domain=host, path=SSO_PATH)
+    url = base + "/account/appointments"
+    for _ in range(10):
+        r = s.get(url, allow_redirects=False, timeout=TIMEOUT)
+        if r.status_code == 403:
+            raise click.ClickException("403 — Doctolib's bot shield refused the sign-in redirect; retry in a minute.")
+        location = r.headers.get("Location")
+        if not location:
+            break
+        url = location if "://" in location else base + location
+    app = {c.name: c.value for c in s.cookies if c.path == "/" and c.domain.lstrip(".") in (host, host.removeprefix("www."))}
+    if urlparse(url).path.startswith(SSO_PATH) or SESSION_COOKIE not in app:
+        raise click.ClickException("The Doctolib sign-in (SSO) session is signed out or expired.")
+    # Keycloak re-sets its cookies on its realm path; those supersede the ones sent on SSO_PATH.
+    fresh = {c.name: c.value for c in s.cookies if c.name in SSO_COOKIES and c.path != SSO_PATH}
+    return app, {**sso, **fresh}
 
 
 # --------------------------------------------------------------------------- #
@@ -282,25 +315,25 @@ def save_config(cfg: dict) -> None:
         pending_marker().unlink(missing_ok=True)  # no vault here: the working copy is the source
 
 
-def with_session(cfg: dict, country: str, cookie: str, source: str) -> dict:
-    """`cfg` with `cookie` as the saved session for `country`, other countries kept."""
+def with_session(cfg: dict, country: str, cookies: dict, sso: dict, source: str) -> dict:
+    """`cfg` with the CLI's web session (`cookies`) and its SSO cookies for `country`, other countries kept."""
     sessions = dict(cfg.get("sessions") or {})
-    sessions[country] = {"cookie": cookie, "source": source,
+    sessions[country] = {"cookies": cookies, "sso": sso, "source": source,
                          "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     return {**cfg, "sessions": sessions}
 
 
-def saved_session(cfg: dict, country: str) -> str | None:
-    """The saved Cookie header for `country`, if any."""
+def saved_entry(cfg: dict, country: str) -> dict:
+    """The saved session for `country`: {"cookies", "sso", "source", "saved_at"}, {} when absent."""
     entry = (cfg.get("sessions") or {}).get(country) or {}
-    return entry.get("cookie") or None
+    return entry if isinstance(entry.get("cookies"), dict) and isinstance(entry.get("sso"), dict) else {}
 
 
 # --------------------------------------------------------------------------- #
 # HTTP client
 # --------------------------------------------------------------------------- #
 class Doctolib:
-    """Client over the patient website's JSON API, anonymous or with a browser session."""
+    """Client over the patient website's JSON API, anonymous or with the CLI's own web session."""
 
     def __init__(self, country: str = "fr", session: requests.Session | None = None):
         self.country = country
@@ -310,10 +343,10 @@ class Doctolib:
                                "Accept-Language": f"{country}-{country.upper()},{country};q=0.9",
                                "Referer": self.base + "/"})
         self.source = "anonymous"
-        self._cookie: str | None = None
-        # A browser session is saved once Doctolib has accepted it, never before.
-        self._save_after_success = False
-        self._cfg: dict = {}
+        self._cookie: str | None = None  # $DOCTOLIB_COOKIE, sent as is
+        self.cookies: dict | None = None  # the CLI's own web session, rotated by every response
+        self.sso: dict = {}
+        self._renewed = False
 
     def _send(self, method: str, url: str, **kw) -> requests.Response:
         """One request with bounded retries on 429/5xx, honoring Retry-After."""
@@ -331,7 +364,10 @@ class Doctolib:
         headers = kw.pop("headers", {})
         if auth:
             headers["Cookie"] = self.cookie()
-        r = self._send(method, self.base + path, headers=headers, **kw)
+        r = self._send(method, self.base + path, headers=dict(headers), **kw)
+        if auth and r.status_code in (301, 302, 401) and self.renew():
+            headers["Cookie"] = self.cookie()
+            r = self._send(method, self.base + path, headers=dict(headers), **kw)
         if auth and r.status_code in (301, 302, 401):
             fix = expired_hint(self.country) if self.source.startswith("saved") else login_hint(self.country)
             raise click.ClickException(f"{r.status_code} — the Doctolib session from {self.source} is "
@@ -346,35 +382,65 @@ class Doctolib:
                                        "list ids with `doctolib documents`.")
         if r.status_code not in (200, 206):
             raise click.ClickException(f"{r.status_code} — {method} {path} failed: {r.text[:200]}")
-        if auth and self._save_after_success:
-            self._save_after_success = False
-            save_config(with_session(self._cfg, self.country, self._cookie, self.source))
+        if auth and self.cookies is not None:
+            self.keep_rotated(r)
         return r
 
     def get(self, path: str, params: dict | None = None, auth: bool = False):
         return self.request("GET", path, auth=auth, params=params).json()
 
     def cookie(self) -> str:
-        """The account's Cookie header: $DOCTOLIB_COOKIE, the freshest browser session, else the saved one.
+        """The account's Cookie header: $DOCTOLIB_COOKIE, else the CLI's own web session.
 
-        A browser session that differs from the saved one is saved after its first accepted request.
+        That session is the saved one, or one minted from the SSO cookies of the Mac's browser
+        (else the saved SSO cookies). The browser's own web session is never used.
         """
-        if self._cookie is None:
+        if self._cookie is not None:
+            return self._cookie
+        if self.cookies is None:
             env = env_value("DOCTOLIB_COOKIE")
-            found = None if env else next(browser_sessions(self.country), None)
-            self._cfg = {} if env else load_config()
-            saved = saved_session(self._cfg, self.country)
             if env:
                 self.source, self._cookie = "env", env
-            elif found:
-                self.source, self._cookie = found
-                self._save_after_success = session_id(found[1]) != session_id(saved or "")
-            elif saved:
-                self.source, self._cookie = "saved", saved
-            else:
+                return env
+            # Rotated web cookies live in the working copy; the SSO identity may come from the vault.
+            local, shared = saved_entry(local_config(), self.country), saved_entry(load_config(), self.country)
+            entry = local or shared
+            self.sso = (shared or local).get("sso") or {}
+            if entry.get("cookies"):
+                self.source, self.cookies = "saved", dict(entry["cookies"])
+            elif not self.renew():
                 raise click.ClickException(f"No Doctolib session in any local browser and none saved. "
                                            f"{login_hint(self.country)}")
-        return self._cookie
+        return "; ".join(f"{k}={v}" for k, v in sorted(self.cookies.items()))
+
+    def renew(self) -> bool:
+        """Mint a new web session once per run, from the browser's SSO cookies, else the saved ones."""
+        if self._renewed or self._cookie is not None:
+            return False
+        self._renewed = True
+        found = next(browser_sessions(self.country), None)
+        source, sso = found if found else ("saved", self.sso)
+        if not sso:
+            return False
+        try:
+            cookies, sso = mint_session(self.base, sso)
+        except click.ClickException as e:
+            log.warning("%s: %s", source, e.message)
+            return False
+        self.source, self.cookies, self.sso = source, cookies, sso
+        # New SSO cookies are what another machine needs: the vault lags until `doctolib auth-sync`.
+        save_config(with_session(load_config(), self.country, cookies, sso, source))
+        return True
+
+    def keep_rotated(self, r: requests.Response) -> None:
+        """Every answer rotates `_doctolib_session`: keep the newest values in the working copy."""
+        rotated = {c.name: c.value for c in r.cookies if c.path == "/" and c.value}
+        if not rotated or all(self.cookies.get(k) == v for k, v in rotated.items()):
+            return
+        self.cookies.update(rotated)
+        cfg = local_config() or load_config()
+        entry = saved_entry(cfg, self.country)
+        write_local(with_session(cfg, self.country, self.cookies, self.sso, entry.get("source") or self.source))
 
 
 # --------------------------------------------------------------------------- #
@@ -709,12 +775,19 @@ def auth_status(as_json):
 @cli.command("auth-sync", epilog="\b\nExamples:\n  doctolib auth-sync\n  doctolib --country de auth-sync")
 @click.pass_obj
 def auth_sync(client: Doctolib):
-    """Save this Mac's browser session to the vault (or retry a pending sync); exits 3 while pending."""
+    """Mint a session from this Mac's browser sign-in and push it to the vault (or retry a pending push).
+
+    Exits 3 while the vault write is pending.
+    """
     found = next(browser_sessions(client.country), None)
     if found:
-        client.source, client._cookie = found
-        identity(client)  # proves Doctolib accepts the session before it replaces the saved one
-        cfg = with_session(load_config(), client.country, found[1], found[0])
+        client._renewed = False
+        client.renew()
+        if client.cookies is None:
+            raise click.ClickException(f"The browser's Doctolib sign-in ({found[0]}) is expired. "
+                                       f"{login_hint(client.country)}")
+        identity(client)  # proves Doctolib accepts the minted session before it is shared
+        cfg = local_config()
     else:
         cfg = local_config()
         if not cfg:

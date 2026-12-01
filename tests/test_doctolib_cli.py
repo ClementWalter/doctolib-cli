@@ -79,11 +79,36 @@ class StubSession:
         path = urlparse(url).path
         self.calls.append((method, path, dict(params or {})))
         answer = self.routes[path]
-        status, body, ctype = answer(params or {}) if callable(answer) else answer
+        status, body, ctype, *set_cookies = answer(params or {}) if callable(answer) else answer
         r = requests.Response()
         r.status_code = status
         r.headers["content-type"] = ctype
         r._content = body if isinstance(body, bytes) else json_dumps(body)
+        # Set-Cookie of the answer, all on path /, as Doctolib rotates `_doctolib_session`.
+        r.cookies = requests.cookies.cookiejar_from_dict(set_cookies[0] if set_cookies else {})
+        self.sent_cookies = (headers or {}).get("Cookie")
+        return r
+
+
+class StubRedirects:
+    """The sign-in redirect chain: {path: (status, Location, {cookie: (value, path)})}; records sent cookies."""
+
+    def __init__(self, routes: dict):
+        self.routes = routes
+        self.headers: dict = {}
+        self.cookies = requests.cookies.RequestsCookieJar()
+        self.paths: list = []
+
+    def get(self, url, allow_redirects=False, timeout=None):
+        path = urlparse(url).path
+        self.paths.append(path)
+        status, location, cookies = self.routes[path]
+        for name, (value, cpath) in cookies.items():
+            self.cookies.set(name, value, domain="www.doctolib.fr", path=cpath)
+        r = requests.Response()
+        r.status_code = status
+        if location:
+            r.headers["Location"] = location
         return r
 
 
@@ -204,18 +229,24 @@ def test_decrypt_cookie_rejects_unencrypted(m):
 @pytest.fixture
 def home(tmp_path):
     cookie_store(tmp_path / "Library/Application Support/Dia/User Data/Default/Cookies", [
-        ("www.doctolib.fr", "_doctolib_session", encrypt("old", "www.doctolib.fr"), 100)])
+        ("www.doctolib.fr", "KEYCLOAK_IDENTITY", encrypt("old", "www.doctolib.fr"), 100)])
     cookie_store(tmp_path / "Library/Application Support/Google/Chrome/Default/Cookies", [
-        ("www.doctolib.fr", "_doctolib_session", encrypt("new", "www.doctolib.fr"), 200),
-        ("www.doctolib.fr", "ssid", encrypt("s", "www.doctolib.fr"), 200)])
+        ("www.doctolib.fr", "KEYCLOAK_IDENTITY", encrypt("new", "www.doctolib.fr"), 200),
+        ("www.doctolib.fr", "KEYCLOAK_SESSION", encrypt("ks", "www.doctolib.fr"), 200),
+        ("www.doctolib.fr", "_doctolib_session", encrypt("browser-web", "www.doctolib.fr"), 200)])
     cookie_store(tmp_path / "Library/Application Support/Arc/User Data/Default/Cookies", [
-        ("www.example.com", "_doctolib_session", encrypt("other", "www.example.com"), 300)])
+        ("www.example.com", "KEYCLOAK_IDENTITY", encrypt("other", "www.example.com"), 300)])
     return tmp_path
 
 
-def test_browser_sessions_prefers_most_recent_session(m, monkeypatch, home):
+def test_browser_sessions_prefers_most_recent_sign_in(m, monkeypatch, home):
     monkeypatch.setattr(m, "keychain_key", lambda service: KEY)
-    assert next(m.browser_sessions("fr", home)) == ("chrome:Default", "_doctolib_session=new; ssid=s")
+    assert next(m.browser_sessions("fr", home)) == ("chrome:Default", {"KEYCLOAK_IDENTITY": "new", "KEYCLOAK_SESSION": "ks"})
+
+
+def test_browser_sessions_never_read_the_browser_web_session(m, monkeypatch, home):
+    monkeypatch.setattr(m, "keychain_key", lambda service: KEY)
+    assert "_doctolib_session" not in next(m.browser_sessions("fr", home))[1]
 
 
 def test_browser_sessions_ignores_other_sites(m, monkeypatch, home):
@@ -223,7 +254,7 @@ def test_browser_sessions_ignores_other_sites(m, monkeypatch, home):
     assert [s for s, _ in m.browser_sessions("fr", home)] == ["chrome:Default", "dia:Default"]
 
 
-def test_browser_sessions_asks_keychain_only_for_stores_with_a_session(m, monkeypatch, home):
+def test_browser_sessions_asks_keychain_only_for_stores_signed_in(m, monkeypatch, home):
     asked = []
     monkeypatch.setattr(m, "keychain_key", lambda service: asked.append(service) or KEY)
     list(m.browser_sessions("fr", home))
@@ -231,110 +262,204 @@ def test_browser_sessions_asks_keychain_only_for_stores_with_a_session(m, monkey
 
 
 # --------------------------------------------------------------------------- #
-# Saved session (vault contract)
+# Minting the CLI's own web session from the SSO cookies
 # --------------------------------------------------------------------------- #
-SAVED = {"sessions": {"fr": {"cookie": "_doctolib_session=saved", "source": "chrome:Default", "saved_at": "x"}}}
+REALM = "/authn/patient/realms/doctolib-patient/"
+SIGN_IN = {
+    "/account/appointments": (302, "/auth/patient_fr", {}),
+    "/auth/patient_fr": (302, REALM + "protocol/openid-connect/auth", {"_doctolib_session": ("pre", "/")}),
+    REALM + "protocol/openid-connect/auth": (302, "https://www.doctolib.fr/auth/patient_fr/callback",
+                                             {"KEYCLOAK_IDENTITY": ("kc-new", REALM), "AUTH_SESSION_ID": ("a", REALM)}),
+    "/auth/patient_fr/callback": (302, "/account/appointments?done=1",
+                                  {"_doctolib_session": ("minted", "/"), "_doctolib_token": ("t", "/"),
+                                   "_doctolib_idp_token": ("x", "/deconnexion")}),
+}
 
 
-def test_session_id_reads_the_session_cookie(m):
-    assert m.session_id("a=1; _doctolib_session=abc; b=2") == "abc"
+@pytest.fixture
+def signed_in():
+    routes = dict(SIGN_IN)
+    first = iter([(302, "/auth/patient_fr", {}), (200, None, {})])
+    stub = StubRedirects(routes)
+    real_get = stub.get
+
+    def get(url, **kw):
+        # The account page redirects to sign-in first, then answers once the session exists.
+        if urlparse(url).path == "/account/appointments":
+            stub.routes["/account/appointments"] = next(first)
+        return real_get(url, **kw)
+    stub.get = get
+    return stub
 
 
-def test_cookie_falls_back_to_saved_session(m, monkeypatch, broker):
-    broker.answers["load"] = SAVED
+def test_mint_session_returns_the_callback_web_session(m, signed_in):
+    cookies, _ = m.mint_session("https://www.doctolib.fr", {"KEYCLOAK_IDENTITY": "kc"}, signed_in)
+    assert cookies["_doctolib_session"] == "minted"
+
+
+def test_mint_session_keeps_only_root_path_cookies(m, signed_in):
+    cookies, _ = m.mint_session("https://www.doctolib.fr", {"KEYCLOAK_IDENTITY": "kc"}, signed_in)
+    assert "_doctolib_idp_token" not in cookies
+
+
+def test_mint_session_returns_refreshed_sso_cookies(m, signed_in):
+    _, sso = m.mint_session("https://www.doctolib.fr", {"KEYCLOAK_IDENTITY": "kc", "KEYCLOAK_SESSION": "ks"}, signed_in)
+    assert sso == {"KEYCLOAK_IDENTITY": "kc-new", "KEYCLOAK_SESSION": "ks"}
+
+
+def test_mint_session_fails_on_the_login_form(m):
+    stub = StubRedirects({"/account/appointments": (302, "/auth/patient_fr", {}),
+                          "/auth/patient_fr": (302, REALM + "protocol/openid-connect/auth", {}),
+                          REALM + "protocol/openid-connect/auth": (200, None, {})})
+    with pytest.raises(click.ClickException, match="sign-in \\(SSO\\) session is signed out or expired"):
+        m.mint_session("https://www.doctolib.fr", {"KEYCLOAK_IDENTITY": "dead"}, stub)
+
+
+# --------------------------------------------------------------------------- #
+# The CLI's session: saved, renewed, rotated (vault contract)
+# --------------------------------------------------------------------------- #
+SAVED = {"sessions": {"fr": {"cookies": {"_doctolib_session": "saved"}, "sso": {"KEYCLOAK_IDENTITY": "kc-saved"},
+                             "source": "dia:Default", "saved_at": "x"}}}
+PATIENTS = "/account/master_patients.json"
+
+
+@pytest.fixture
+def minted(m, monkeypatch):
+    """`mint_session` stub: records the SSO cookies it was given, returns a fresh web session."""
+    calls = []
+
+    def mint(base, sso, session=None):
+        calls.append(sso)
+        return {"_doctolib_session": "minted"}, {**sso, "KEYCLOAK_IDENTITY": "kc-rotated"}
+    monkeypatch.setattr(m, "mint_session", mint)
+    return calls
+
+
+@pytest.fixture
+def no_browser(m, monkeypatch):
     monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+
+
+@pytest.fixture
+def dia(m, monkeypatch):
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter([("dia:Default", {"KEYCLOAK_IDENTITY": "kc-dia"})]))
+
+
+def account(m, *answers):
+    """A client whose patients endpoint gives `answers` in turn (status, set-cookies)."""
+    queue = iter(answers)
+    return m.Doctolib("fr", session=StubSession({PATIENTS: lambda p: (lambda a: (a[0], [], "application/json", a[1]))(next(queue))}))
+
+
+def test_saved_web_session_is_used_first(m, broker, minted, dia):
+    broker.answers["load"] = SAVED
     assert m.Doctolib("fr").cookie() == "_doctolib_session=saved"
 
 
-def test_saved_session_source_is_saved(m, monkeypatch, broker):
+def test_saved_web_session_source_is_saved(m, broker, minted, dia):
     broker.answers["load"] = SAVED
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
     c = m.Doctolib("fr")
     c.cookie()
     assert c.source == "saved"
 
 
-def test_saved_session_of_another_country_is_not_used(m, monkeypatch, broker):
+def test_without_saved_session_mints_from_the_browser_sso(m, minted, dia):
+    m.Doctolib("fr").cookie()
+    assert minted == [{"KEYCLOAK_IDENTITY": "kc-dia"}]
+
+
+def test_without_browser_mints_from_the_saved_sso(m, broker, minted, no_browser):
+    broker.answers["load"] = {"sessions": {"fr": {**SAVED["sessions"]["fr"], "cookies": {}}}}
+    m.Doctolib("fr").cookie()
+    assert minted == [{"KEYCLOAK_IDENTITY": "kc-saved"}]
+
+
+def test_minted_session_is_saved_locally(m, minted, dia):
+    m.Doctolib("fr").cookie()
+    assert m.saved_entry(m.local_config(), "fr")["cookies"] == {"_doctolib_session": "minted"}
+
+
+def test_minted_session_saves_refreshed_sso(m, minted, dia):
+    m.Doctolib("fr").cookie()
+    assert m.saved_entry(m.local_config(), "fr")["sso"]["KEYCLOAK_IDENTITY"] == "kc-rotated"
+
+
+def test_minted_session_is_not_pushed_to_the_vault(m, broker, minted, dia):
+    m.Doctolib("fr").cookie()
+    assert broker.saved() == []
+
+
+def test_minted_session_is_marked_pending(m, minted, dia):
+    m.Doctolib("fr").cookie()
+    assert m.pending_marker().exists()
+
+
+def test_minted_session_keeps_other_countries(m, broker, minted, dia):
+    broker.answers["load"] = {"sessions": {"de": SAVED["sessions"]["fr"]}}
+    m.Doctolib("fr").cookie()
+    assert "de" in m.local_config()["sessions"]
+
+
+def test_no_sso_anywhere_names_the_fix(m, no_browser):
+    with pytest.raises(click.ClickException, match="none saved"):
+        m.Doctolib("fr").cookie()
+
+
+def test_saved_session_of_another_country_is_not_used(m, broker, no_browser):
     broker.answers["load"] = SAVED
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
     with pytest.raises(click.ClickException, match="none saved"):
         m.Doctolib("de").cookie()
 
 
-def test_cookie_prefers_browser_over_saved(m, monkeypatch, broker):
+def test_rotated_web_session_is_kept_locally(m, broker, no_browser):
     broker.answers["load"] = SAVED
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter([("chrome:Default", "_doctolib_session=new")]))
-    assert m.Doctolib("fr").cookie() == "_doctolib_session=new"
+    account(m, (200, {"_doctolib_session": "rotated"})).get(PATIENTS, auth=True)
+    assert m.saved_entry(m.local_config(), "fr")["cookies"]["_doctolib_session"] == "rotated"
 
 
-@pytest.fixture
-def browser_client(m, monkeypatch):
-    """A client whose browser holds `_doctolib_session=new`, answering the patients list with `status`."""
-    def make(status=200):
-        monkeypatch.setattr(m, "browser_sessions", lambda country: iter([("chrome:Default", "_doctolib_session=new")]))
-        c = m.Doctolib("fr", session=StubSession({"/account/master_patients.json": (status, [], "application/json")}))
-        return c
-    return make
+def test_rotated_web_session_is_sent_next(m, broker, no_browser):
+    broker.answers["load"] = SAVED
+    c = account(m, (200, {"_doctolib_session": "rotated"}), (200, {}))
+    c.get(PATIENTS, auth=True)
+    c.get(PATIENTS, auth=True)
+    assert c.s.sent_cookies == "_doctolib_session=rotated"
 
 
-def test_new_browser_session_is_not_pushed_to_the_vault(m, broker, browser_client):
-    browser_client().get("/account/master_patients.json", auth=True)
-    assert broker.saved() == []
+def test_rotation_does_not_mark_pending(m, broker, no_browser):
+    broker.answers["load"] = SAVED
+    account(m, (200, {"_doctolib_session": "rotated"})).get(PATIENTS, auth=True)
+    assert not m.pending_marker().exists()
 
 
-def test_new_browser_session_is_marked_pending(m, browser_client):
-    browser_client().get("/account/master_patients.json", auth=True)
-    assert m.pending_marker().exists()
+def test_local_rotated_session_wins_over_the_vault_copy(m, broker, no_browser):
+    m.write_local({"sessions": {"fr": {**SAVED["sessions"]["fr"], "cookies": {"_doctolib_session": "local"}}}})
+    broker.answers["load"] = SAVED
+    assert m.Doctolib("fr").cookie() == "_doctolib_session=local"
 
 
-def test_new_browser_session_is_saved_locally(m, browser_client):
-    browser_client().get("/account/master_patients.json", auth=True)
-    assert m.saved_session(m.local_config(), "fr") == "_doctolib_session=new"
+def test_expired_web_session_is_renewed_and_retried(m, broker, minted, no_browser):
+    broker.answers["load"] = SAVED
+    assert account(m, (401, {}), (200, {})).get(PATIENTS, auth=True) == []
 
 
-def test_new_browser_session_keeps_other_countries(m, broker, browser_client):
-    broker.answers["load"] = {"sessions": {"de": {"cookie": "_doctolib_session=de"}}}
-    browser_client().get("/account/master_patients.json", auth=True)
-    assert m.saved_session(m.local_config(), "de") == "_doctolib_session=de"
+def test_expired_web_session_renews_from_the_saved_sso(m, broker, minted, no_browser):
+    broker.answers["load"] = SAVED
+    account(m, (401, {}), (200, {})).get(PATIENTS, auth=True)
+    assert minted == [{"KEYCLOAK_IDENTITY": "kc-saved"}]
 
 
-def test_browser_session_equal_to_saved_is_not_resaved(m, monkeypatch, broker, browser_client):
-    broker.answers["load"] = {"sessions": {"fr": {"cookie": "_doctolib_session=new; datadome=other"}}}
-    writes = []
-    monkeypatch.setattr(m, "write_local", writes.append)
-    browser_client().get("/account/master_patients.json", auth=True)
-    assert writes == []
-
-
-def test_browser_session_is_saved_once_per_run(m, monkeypatch, browser_client):
-    writes = []
-    monkeypatch.setattr(m, "write_local", writes.append)
-    c = browser_client()
-    c.get("/account/master_patients.json", auth=True)
-    c.get("/account/master_patients.json", auth=True)
-    assert len(writes) == 1
-
-
-def test_rejected_browser_session_is_not_saved(m, browser_client):
+def test_renewal_happens_once_per_run(m, broker, minted, no_browser):
+    broker.answers["load"] = SAVED
     with pytest.raises(click.ClickException):
-        browser_client(401).get("/account/master_patients.json", auth=True)
-    assert not m.CONFIG_PATH.exists()
+        account(m, (401, {}), (401, {}), (401, {})).get(PATIENTS, auth=True)
+    assert len(minted) == 1
 
 
-def test_pending_local_session_is_reused_on_the_next_run(m, monkeypatch, browser_client):
-    browser_client().get("/account/master_patients.json", auth=True)
-    writes = []
-    monkeypatch.setattr(m, "write_local", writes.append)
-    browser_client().get("/account/master_patients.json", auth=True)
-    assert writes == []
-
-
-def test_expired_saved_session_names_auth_sync(m, monkeypatch, broker):
+def test_expired_sso_names_auth_sync(m, broker, monkeypatch, no_browser):
     broker.answers["load"] = SAVED
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
-    c = m.Doctolib("fr", session=StubSession({"/account/master_patients.json": (401, {}, "application/json")}))
+    monkeypatch.setattr(m, "mint_session", lambda *a, **k: (_ for _ in ()).throw(click.ClickException("expired")))
     with pytest.raises(click.ClickException, match="then run `doctolib auth-sync` there"):
-        c.get("/account/master_patients.json", auth=True)
+        account(m, (401, {})).get(PATIENTS, auth=True)
 
 
 def test_missing_session_without_browser_names_the_mac(m, monkeypatch):
@@ -350,21 +475,21 @@ def test_bot_shield_403_off_mac_names_datacenter_ip(m, monkeypatch):
 
 
 def test_load_config_prefers_pending_local_copy(m, broker):
-    m.write_local({"sessions": {"fr": {"cookie": "local"}}})
+    m.write_local({"marker": "local"})
     m.pending_marker().touch()
     broker.answers["load"] = SAVED
-    assert m.saved_session(m.load_config(), "fr") == "local"
+    assert m.load_config() == {"marker": "local"}
 
 
 def test_load_config_prefers_vault_over_local_copy(m, broker):
-    m.write_local({"sessions": {"fr": {"cookie": "local"}}})
+    m.write_local({"marker": "local"})
     broker.answers["load"] = SAVED
-    assert m.saved_session(m.load_config(), "fr") == "_doctolib_session=saved"
+    assert m.load_config() == SAVED
 
 
 def test_load_config_falls_back_to_local_copy(m):
-    m.write_local({"sessions": {"fr": {"cookie": "local"}}})
-    assert m.saved_session(m.load_config(), "fr") == "local"
+    m.write_local({"marker": "local"})
+    assert m.load_config() == {"marker": "local"}
 
 
 def test_save_config_is_private(m):
@@ -380,13 +505,6 @@ def test_save_config_never_calls_the_broker(m, broker):
 def test_save_config_leaves_marker_for_auth_sync(m):
     m.save_config(SAVED)
     assert m.pending_marker().exists()
-
-
-def test_auth_sync_clears_the_marker_once_in_vault(m, monkeypatch):
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
-    m.save_config(SAVED)
-    CliRunner().invoke(m.cli, ["auth-sync"])
-    assert not m.pending_marker().exists()
 
 
 def test_save_config_without_broker_keeps_no_marker(m, monkeypatch):
@@ -409,37 +527,44 @@ def test_auth_status_reports_pending(m, broker):
 
 def test_auth_status_prints_no_secret(m, broker):
     m.write_local(SAVED)
-    assert "_doctolib_session" not in CliRunner().invoke(m.cli, ["auth-status", "--json"]).output
+    assert "kc-saved" not in CliRunner().invoke(m.cli, ["auth-status", "--json"]).output
 
 
-def test_auth_sync_exits_3_while_pending(m, monkeypatch, broker):
+def test_auth_sync_exits_3_while_pending(m, broker, no_browser):
     broker.answers["save"] = {"source": "pending", "pending": True}
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
     m.write_local(SAVED)
     assert CliRunner().invoke(m.cli, ["auth-sync"]).exit_code == 3
 
 
-def test_auth_sync_without_any_session_names_the_fix(m, monkeypatch):
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+def test_auth_sync_clears_the_marker_once_in_vault(m, no_browser):
+    m.save_config(SAVED)
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert not m.pending_marker().exists()
+
+
+def test_auth_sync_without_any_session_names_the_fix(m, no_browser):
     assert "sign in at https://www.doctolib.fr" in CliRunner().invoke(m.cli, ["auth-sync"]).output
 
 
 @pytest.fixture
-def sync_with_browser(m, monkeypatch, broker):
-    """`auth-sync` on a Mac whose browser holds `_doctolib_session=new`, accepted by Doctolib."""
+def sync_with_browser(m, monkeypatch, broker, minted, dia):
+    """`auth-sync` on a Mac signed in to Doctolib in Dia, the minted session accepted by Doctolib."""
     patient = {"id": 1, "first_name": "Bob", "last_name": "Example", "kind": "main"}
-    stub = m.Doctolib("fr", session=StubSession({"/account/master_patients.json": ok([patient])}))
+    stub = m.Doctolib("fr", session=StubSession({PATIENTS: ok([patient])}))
     monkeypatch.setattr(m, "Doctolib", lambda country: stub)
-    monkeypatch.setattr(m, "browser_sessions", lambda country: iter([("chrome:Default", "_doctolib_session=new")]))
     return CliRunner().invoke(m.cli, ["auth-sync"])
 
 
-def test_auth_sync_pushes_the_browser_session(m, broker, sync_with_browser):
-    assert m.saved_session(broker.saved()[-1], "fr") == "_doctolib_session=new"
+def test_auth_sync_pushes_a_session_minted_from_the_browser(m, broker, sync_with_browser):
+    assert m.saved_entry(broker.saved()[-1], "fr")["cookies"] == {"_doctolib_session": "minted"}
+
+
+def test_auth_sync_mints_from_the_browser_sso(minted, sync_with_browser):
+    assert minted == [{"KEYCLOAK_IDENTITY": "kc-dia"}]
 
 
 def test_auth_sync_output_has_no_cookie(sync_with_browser):
-    assert "_doctolib_session" not in sync_with_browser.output
+    assert "minted" not in sync_with_browser.output
 
 
 def test_cookie_prefers_env(m, monkeypatch):

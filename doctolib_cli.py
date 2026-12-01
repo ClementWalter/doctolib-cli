@@ -82,6 +82,19 @@ BROWSERS = [
 ]
 
 
+# Sign-in redirect parameters that act as one-time credentials; --debug logs them redacted.
+_OAUTH_PARAMS = re.compile(r"\b(code|state|session_state|nonce)=[^&\s\"]+")
+
+
+class RedactOAuth(logging.Filter):
+    """Masks OAuth codes and states in urllib3's request lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _OAUTH_PARAMS.sub(r"\1=…", record.getMessage())
+        record.args = ()
+        return True
+
+
 def login_hint(country: str) -> str:
     """How to get a working session, on a Mac with a browser or on a machine without one."""
     if sys.platform != "darwin":
@@ -729,6 +742,8 @@ def short_time(iso: str | None) -> str:
 def cli(ctx, country, debug):
     """Read a Doctolib account and search practitioners' open slots."""
     logging.basicConfig(level=logging.DEBUG if debug else logging.INFO, format="%(message)s", stream=sys.stderr)
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(RedactOAuth())
     ctx.obj = Doctolib(country)
 
 

@@ -13,17 +13,21 @@ practitioner's visit motives, open slots, and a ranking by earliest slot.
 
 Doctolib has no public API (its Partner API is for medical software vendors).
 This tool uses the JSON API behind the patient website. Account commands reuse
-the session of your signed-in browser and never store it. It is read-only: it
-never books or cancels an appointment.
+the session of your signed-in browser and save it (chmod 600) in
+`~/.config/doctolib-cli/config.json`, and in your 1Password vault through
+`claudine-secret` when it is installed, so a machine without a browser (a Linux
+box) can use it: `doctolib auth-sync` pushes it, `doctolib auth-status` shows
+where it lives. It is read-only: it never books or cancels an appointment.
 
 ## Install
 
-Requires macOS, Python 3.11+, `uv`, and for the account commands a Chromium
-browser (Chrome, Arc, Brave, Edge or Dia) signed in to https://www.doctolib.fr.
+Requires Python 3.11+ and `uv`. For the account commands: on macOS a Chromium
+browser (Chrome, Arc, Brave, Edge or Dia) signed in to https://www.doctolib.fr;
+elsewhere a session saved from that Mac (vault or config file).
 
 ```console
 uv run claudine/scripts/link_clis.py   # links bin/doctolib into ~/.local/bin
-doctolib connect
+doctolib whoami
 ```
 
 `bin/doctolib` is a symlink to `doctolib_cli.py`, a PEP 723 script with pinned
@@ -53,5 +57,6 @@ The tests are offline and use synthetic data.
 
 See https://clementwalter.github.io/claude-extensions/privacy/. The tool talks
 only to doctolib.fr (or .de, .it) and to nominatim.openstreetmap.org (the city
-name of a search), and writes only the files you ask it to download and a cache
-of geocoded city names.
+name of a search), and writes only the files you ask it to download, a cache
+of geocoded city names, and the Doctolib session in
+`~/.config/doctolib-cli/config.json` (and your own vault, when configured).

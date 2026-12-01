@@ -150,6 +150,36 @@ def document():
     }
 
 
+class StubBroker:
+    """Stands in for `claudine-secret auth`: canned answers per operation, every call recorded."""
+
+    def __init__(self):
+        self.answers = {"load": {}, "save": {"source": "vault", "pending": False}, "status": {}}
+        self.calls: list = []
+
+    def __call__(self, operation, config=None):
+        self.calls.append((operation, config))
+        return self.answers[operation]
+
+    def saved(self):
+        return [c for op, c in self.calls if op == "save"]
+
+
+@pytest.fixture(autouse=True)
+def broker(m, monkeypatch, tmp_path):
+    """Every test gets a private config path and a stub broker: real user config is never touched."""
+    stub = StubBroker()
+    stub.real_helper = m.broker_helper
+    helper = tmp_path / "broker" / "claudine-secret"
+    helper.parent.mkdir()
+    helper.touch()
+    monkeypatch.setattr(m, "CONFIG_PATH", tmp_path / "config" / "config.json")
+    monkeypatch.setattr(m, "broker_helper", lambda: str(helper))
+    monkeypatch.setattr(m, "auth_broker", stub)
+    monkeypatch.delenv("DOCTOLIB_COOKIE", raising=False)
+    return stub
+
+
 def client_with(m, routes, cookie="_doctolib_session=synthetic"):
     c = m.Doctolib("fr", session=StubSession(routes))
     c._cookie, c.source = cookie, "stub"
@@ -198,6 +228,195 @@ def test_browser_sessions_asks_keychain_only_for_stores_with_a_session(m, monkey
     monkeypatch.setattr(m, "keychain_key", lambda service: asked.append(service) or KEY)
     list(m.browser_sessions("fr", home))
     assert asked == ["Chrome Safe Storage", "Dia Safe Storage"]
+
+
+# --------------------------------------------------------------------------- #
+# Saved session (vault contract)
+# --------------------------------------------------------------------------- #
+SAVED = {"sessions": {"fr": {"cookie": "_doctolib_session=saved", "source": "chrome:Default", "saved_at": "x"}}}
+
+
+def test_session_id_reads_the_session_cookie(m):
+    assert m.session_id("a=1; _doctolib_session=abc; b=2") == "abc"
+
+
+def test_cookie_falls_back_to_saved_session(m, monkeypatch, broker):
+    broker.answers["load"] = SAVED
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+    assert m.Doctolib("fr").cookie() == "_doctolib_session=saved"
+
+
+def test_saved_session_source_is_saved(m, monkeypatch, broker):
+    broker.answers["load"] = SAVED
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+    c = m.Doctolib("fr")
+    c.cookie()
+    assert c.source == "saved"
+
+
+def test_saved_session_of_another_country_is_not_used(m, monkeypatch, broker):
+    broker.answers["load"] = SAVED
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+    with pytest.raises(click.ClickException, match="none saved"):
+        m.Doctolib("de").cookie()
+
+
+def test_cookie_prefers_browser_over_saved(m, monkeypatch, broker):
+    broker.answers["load"] = SAVED
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter([("chrome:Default", "_doctolib_session=new")]))
+    assert m.Doctolib("fr").cookie() == "_doctolib_session=new"
+
+
+@pytest.fixture
+def browser_client(m, monkeypatch):
+    """A client whose browser holds `_doctolib_session=new`, answering the patients list with `status`."""
+    def make(status=200):
+        monkeypatch.setattr(m, "browser_sessions", lambda country: iter([("chrome:Default", "_doctolib_session=new")]))
+        c = m.Doctolib("fr", session=StubSession({"/account/master_patients.json": (status, [], "application/json")}))
+        return c
+    return make
+
+
+def test_new_browser_session_is_saved_to_the_vault(m, broker, browser_client):
+    browser_client().get("/account/master_patients.json", auth=True)
+    assert m.saved_session(broker.saved()[0], "fr") == "_doctolib_session=new"
+
+
+def test_new_browser_session_is_saved_locally(m, browser_client):
+    browser_client().get("/account/master_patients.json", auth=True)
+    assert m.saved_session(m.local_config(), "fr") == "_doctolib_session=new"
+
+
+def test_new_browser_session_keeps_other_countries(m, broker, browser_client):
+    broker.answers["load"] = {"sessions": {"de": {"cookie": "_doctolib_session=de"}}}
+    browser_client().get("/account/master_patients.json", auth=True)
+    assert m.saved_session(m.local_config(), "de") == "_doctolib_session=de"
+
+
+def test_browser_session_equal_to_saved_is_not_resaved(m, broker, browser_client):
+    broker.answers["load"] = {"sessions": {"fr": {"cookie": "_doctolib_session=new; datadome=other"}}}
+    browser_client().get("/account/master_patients.json", auth=True)
+    assert broker.saved() == []
+
+
+def test_browser_session_is_saved_once_per_run(m, broker, browser_client):
+    c = browser_client()
+    c.get("/account/master_patients.json", auth=True)
+    c.get("/account/master_patients.json", auth=True)
+    assert len(broker.saved()) == 1
+
+
+def test_rejected_browser_session_is_not_saved(m, broker, browser_client):
+    with pytest.raises(click.ClickException):
+        browser_client(401).get("/account/master_patients.json", auth=True)
+    assert broker.saved() == []
+
+
+def test_expired_saved_session_names_auth_sync(m, monkeypatch, broker):
+    broker.answers["load"] = SAVED
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+    c = m.Doctolib("fr", session=StubSession({"/account/master_patients.json": (401, {}, "application/json")}))
+    with pytest.raises(click.ClickException, match="then run `doctolib auth-sync` there"):
+        c.get("/account/master_patients.json", auth=True)
+
+
+def test_missing_session_without_browser_names_the_mac(m, monkeypatch):
+    monkeypatch.setattr(m.sys, "platform", "linux")
+    assert "On the Mac" in m.login_hint("fr")
+
+
+def test_bot_shield_403_off_mac_names_datacenter_ip(m, monkeypatch):
+    monkeypatch.setattr(m.sys, "platform", "linux")
+    c = client_with(m, {"/availabilities.json": (403, b"<html>", "text/html")})
+    with pytest.raises(click.ClickException, match="datacenter IP"):
+        c.get("/availabilities.json")
+
+
+def test_load_config_prefers_pending_local_copy(m, broker):
+    m.write_local({"sessions": {"fr": {"cookie": "local"}}})
+    m.pending_marker().touch()
+    broker.answers["load"] = SAVED
+    assert m.saved_session(m.load_config(), "fr") == "local"
+
+
+def test_load_config_prefers_vault_over_local_copy(m, broker):
+    m.write_local({"sessions": {"fr": {"cookie": "local"}}})
+    broker.answers["load"] = SAVED
+    assert m.saved_session(m.load_config(), "fr") == "_doctolib_session=saved"
+
+
+def test_load_config_falls_back_to_local_copy(m):
+    m.write_local({"sessions": {"fr": {"cookie": "local"}}})
+    assert m.saved_session(m.load_config(), "fr") == "local"
+
+
+def test_save_config_is_private(m):
+    m.save_config(SAVED)
+    assert m.CONFIG_PATH.stat().st_mode & 0o777 == 0o600
+
+
+def test_save_config_clears_marker_once_in_vault(m):
+    m.save_config(SAVED)
+    assert not m.pending_marker().exists()
+
+
+def test_save_config_keeps_marker_while_vault_pending(m, broker):
+    broker.answers["save"] = {"source": "pending", "pending": True}
+    m.save_config(SAVED)
+    assert m.pending_marker().exists()
+
+
+def test_save_config_without_broker_keeps_no_marker(m, monkeypatch):
+    monkeypatch.setattr(m, "broker_helper", lambda: None)
+    m.save_config(SAVED)
+    assert not m.pending_marker().exists()
+
+
+def test_vault_off_disables_the_broker(monkeypatch, broker):
+    monkeypatch.setenv("DOCTOLIB_VAULT", "off")
+    assert broker.real_helper() is None
+
+
+def test_auth_status_reports_pending(m, broker):
+    m.write_local(SAVED)
+    m.pending_marker().touch()
+    out = CliRunner().invoke(m.cli, ["auth-status", "--json"]).output
+    assert json.loads(out)["pending"] is True
+
+
+def test_auth_status_prints_no_secret(m, broker):
+    m.write_local(SAVED)
+    assert "_doctolib_session" not in CliRunner().invoke(m.cli, ["auth-status", "--json"]).output
+
+
+def test_auth_sync_exits_3_while_pending(m, monkeypatch, broker):
+    broker.answers["save"] = {"source": "pending", "pending": True}
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+    m.write_local(SAVED)
+    assert CliRunner().invoke(m.cli, ["auth-sync"]).exit_code == 3
+
+
+def test_auth_sync_without_any_session_names_the_fix(m, monkeypatch):
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+    assert "sign in at https://www.doctolib.fr" in CliRunner().invoke(m.cli, ["auth-sync"]).output
+
+
+@pytest.fixture
+def sync_with_browser(m, monkeypatch, broker):
+    """`auth-sync` on a Mac whose browser holds `_doctolib_session=new`, accepted by Doctolib."""
+    patient = {"id": 1, "first_name": "Bob", "last_name": "Example", "kind": "main"}
+    stub = m.Doctolib("fr", session=StubSession({"/account/master_patients.json": ok([patient])}))
+    monkeypatch.setattr(m, "Doctolib", lambda country: stub)
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter([("chrome:Default", "_doctolib_session=new")]))
+    return CliRunner().invoke(m.cli, ["auth-sync"])
+
+
+def test_auth_sync_pushes_the_browser_session(m, broker, sync_with_browser):
+    assert m.saved_session(broker.saved()[-1], "fr") == "_doctolib_session=new"
+
+
+def test_auth_sync_output_has_no_cookie(sync_with_browser):
+    assert "_doctolib_session" not in sync_with_browser.output
 
 
 def test_cookie_prefers_env(m, monkeypatch):
@@ -436,6 +655,7 @@ def run(m, monkeypatch, search_hit, info, appointment, document):
 
 @pytest.mark.parametrize("args", [
     ["connect", "--json"],
+    ["whoami", "--json"],
     ["patients", "--json"],
     ["appointments", "--json"],
     ["appointments", "--past", "--json"],
@@ -466,8 +686,8 @@ def test_download_writes_the_file(m, monkeypatch, tmp_path, document):
         return real_request(method, path, auth=auth, **kw)
     monkeypatch.setattr(stub, "request", request)
     monkeypatch.setattr(m, "Doctolib", lambda country: stub)
-    CliRunner().invoke(m.cli, ["download", document["id"], "--target-dir", str(tmp_path)])
-    assert [p.read_bytes() for p in tmp_path.iterdir()] == [b"%PDF-1.7"]
+    CliRunner().invoke(m.cli, ["download", document["id"], "--target-dir", str(tmp_path / "out")])
+    assert [p.read_bytes() for p in (tmp_path / "out").iterdir()] == [b"%PDF-1.7"]
 
 
 if __name__ == "__main__":

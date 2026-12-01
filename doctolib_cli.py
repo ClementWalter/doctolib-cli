@@ -18,7 +18,9 @@ This CLI talks to the JSON API the patient website itself uses:
 - public reads (search, practitioner profile, open slots) need no login;
 - account reads (patients, appointments, documents) reuse the session of a
   signed-in Chromium browser (Chrome, Arc, Brave, Edge, Dia), whose cookie store
-  is decrypted with the macOS keychain key.
+  is decrypted with the macOS keychain key. That session is saved through the
+  shared vault contract (`claudine-secret auth … doctolib`, working copy in
+  ~/.config/doctolib-cli/config.json), so a machine without a browser uses it.
 
 Read-only: it never books or cancels. Downloading a document marks it as read
 on Doctolib, as opening it on the website does.
@@ -40,7 +42,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -62,6 +64,7 @@ MAX_PAGES = 100
 WINDOW_DAYS = 15
 CACHE_DIR = Path.home() / ".cache" / "doctolib-cli"
 SESSION_COOKIE = "_doctolib_session"
+CONFIG_PATH = Path.home() / ".config" / "doctolib-cli" / "config.json"
 
 # (label, browser root under $HOME, keychain service holding the cookie key)
 BROWSERS = [
@@ -74,8 +77,19 @@ BROWSERS = [
 
 
 def login_hint(country: str) -> str:
-    return (f"Sign in at {HOSTS[country]} in Chrome (or Arc, Brave, Edge, Dia), then retry. "
+    """How to get a working session, on a Mac with a browser or on a machine without one."""
+    if sys.platform != "darwin":
+        return (f"This machine has no browser session; it uses the one saved from the Mac. On the Mac, sign in at "
+                f"{HOSTS[country]} in Chrome (or Arc, Brave, Edge, Dia), then run `doctolib auth-sync` there.")
+    return (f"Sign in at {HOSTS[country]} in Chrome (or Arc, Brave, Edge, Dia), then retry "
+            "(`doctolib auth-sync` also shares it with machines without a browser). "
             "If macOS asks to let `security` use the browser's \"Safe Storage\" key, click Always Allow.")
+
+
+def expired_hint(country: str) -> str:
+    """How to replace a saved session that Doctolib no longer accepts."""
+    return (f"On the Mac, sign in at {HOSTS[country]} in Chrome (or Arc, Brave, Edge, Dia), "
+            "then run `doctolib auth-sync` there.")
 
 
 def env_value(name: str) -> str:
@@ -172,6 +186,116 @@ def browser_sessions(country: str, home: Path | None = None):
             yield source, "; ".join(f"{k}={v}" for k, v in sorted(jar.items()))
 
 
+def session_id(cookie: str) -> str | None:
+    """The `_doctolib_session` value inside a Cookie header: what identifies the session."""
+    m = re.search(rf"(?:^|;\s*){SESSION_COOKIE}=([^;]*)", cookie or "")
+    return m.group(1) if m else None
+
+
+# --------------------------------------------------------------------------- #
+# Saved session: the vault contract
+# --------------------------------------------------------------------------- #
+def broker_helper() -> str | None:
+    """Path of the `claudine-secret` vault broker; None when $DOCTOLIB_VAULT=off keeps sessions local."""
+    if env_value("DOCTOLIB_VAULT").lower() in ("off", "0", "false", "no"):
+        return None
+    return shutil.which("claudine-secret") or str(Path.home() / ".local/bin/claudine-secret")
+
+
+def auth_broker(operation: str, config: dict | None = None) -> dict:
+    """One broker call; the credential travels on stdin, never in argv. {} when unavailable."""
+    helper = broker_helper()
+    if not helper:
+        return {}
+    args = [helper, "auth", operation, "doctolib"] + (["--json"] if operation == "status" else [])
+    try:
+        result = subprocess.run(args, input=jsonlib.dumps(config) if config is not None else None,
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    # `save` exits 3 when the vault write is still pending; `load` exits 3 when the vault has nothing.
+    if result.returncode not in (0, 3) or (operation == "load" and result.returncode) or not result.stdout.strip():
+        return {}
+    try:
+        payload = jsonlib.loads(result.stdout)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def pending_marker() -> Path:
+    """Present while the local working copy holds a session the vault has not received yet."""
+    return CONFIG_PATH.with_suffix(".pending")
+
+
+def local_config() -> dict:
+    """The working copy, {} when absent or unreadable."""
+    try:
+        data = jsonlib.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_config() -> dict:
+    """A pending local save first (newer than the vault), then the vault, then the working copy."""
+    if pending_marker().exists() and CONFIG_PATH.exists():
+        return local_config()
+    return auth_broker("load") or local_config()
+
+
+def write_local(cfg: dict) -> None:
+    """Atomic chmod-600 write of the working copy."""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".config-", dir=CONFIG_PATH.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(jsonlib.dumps(cfg, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_PATH)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def sync_vault(cfg: dict) -> dict:
+    """Push `cfg` to the vault; the pending marker goes once the vault holds it."""
+    meta = auth_broker("save", cfg)
+    if meta.get("source") == "vault" and not meta.get("pending"):
+        pending_marker().unlink(missing_ok=True)
+    return meta
+
+
+def save_config(cfg: dict) -> None:
+    """Working copy first (marked pending), then a best-effort vault sync."""
+    helper = broker_helper()
+    if helper and Path(helper).exists():
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        pending_marker().touch(mode=0o600)
+    write_local(cfg)
+    if not (helper and Path(helper).exists()):
+        pending_marker().unlink(missing_ok=True)  # no vault here: the working copy is the source
+        return
+    meta = sync_vault(cfg)
+    if meta.get("pending") or meta.get("source") != "vault":
+        log.warning("Doctolib session saved locally; vault synchronization is pending (`doctolib auth-sync`).")
+
+
+def with_session(cfg: dict, country: str, cookie: str, source: str) -> dict:
+    """`cfg` with `cookie` as the saved session for `country`, other countries kept."""
+    sessions = dict(cfg.get("sessions") or {})
+    sessions[country] = {"cookie": cookie, "source": source,
+                         "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    return {**cfg, "sessions": sessions}
+
+
+def saved_session(cfg: dict, country: str) -> str | None:
+    """The saved Cookie header for `country`, if any."""
+    entry = (cfg.get("sessions") or {}).get(country) or {}
+    return entry.get("cookie") or None
+
+
 # --------------------------------------------------------------------------- #
 # HTTP client
 # --------------------------------------------------------------------------- #
@@ -187,6 +311,9 @@ class Doctolib:
                                "Referer": self.base + "/"})
         self.source = "anonymous"
         self._cookie: str | None = None
+        # A browser session is saved once Doctolib has accepted it, never before.
+        self._save_after_success = False
+        self._cfg: dict = {}
 
     def _send(self, method: str, url: str, **kw) -> requests.Response:
         """One request with bounded retries on 429/5xx, honoring Retry-After."""
@@ -206,32 +333,47 @@ class Doctolib:
             headers["Cookie"] = self.cookie()
         r = self._send(method, self.base + path, headers=headers, **kw)
         if auth and r.status_code in (301, 302, 401):
+            fix = expired_hint(self.country) if self.source.startswith("saved") else login_hint(self.country)
             raise click.ClickException(f"{r.status_code} — the Doctolib session from {self.source} is "
-                                       f"signed out or expired. {login_hint(self.country)}")
+                                       f"signed out or expired. {fix}")
         if r.status_code == 403:
+            where = ("" if sys.platform == "darwin" else
+                     " From a datacenter IP the shield may refuse every request; run the command on the Mac.")
             raise click.ClickException("403 — Doctolib's bot shield refused the request; open the site "
-                                       "once in the browser, then retry in a minute.")
+                                       f"once in the browser, then retry in a minute.{where}")
         if r.status_code == 404 and path.startswith("/v2/account/documents/"):
             raise click.ClickException(f"404 — no document {path.rsplit('/', 1)[-1]} on this account; "
                                        "list ids with `doctolib documents`.")
         if r.status_code not in (200, 206):
             raise click.ClickException(f"{r.status_code} — {method} {path} failed: {r.text[:200]}")
+        if auth and self._save_after_success:
+            self._save_after_success = False
+            save_config(with_session(self._cfg, self.country, self._cookie, self.source))
         return r
 
     def get(self, path: str, params: dict | None = None, auth: bool = False):
         return self.request("GET", path, auth=auth, params=params).json()
 
     def cookie(self) -> str:
-        """The account's Cookie header: $DOCTOLIB_COOKIE, else the freshest browser session."""
+        """The account's Cookie header: $DOCTOLIB_COOKIE, the freshest browser session, else the saved one.
+
+        A browser session that differs from the saved one is saved after its first accepted request.
+        """
         if self._cookie is None:
             env = env_value("DOCTOLIB_COOKIE")
+            found = None if env else next(browser_sessions(self.country), None)
+            self._cfg = {} if env else load_config()
+            saved = saved_session(self._cfg, self.country)
             if env:
                 self.source, self._cookie = "env", env
-            else:
-                found = next(browser_sessions(self.country), None)
-                if not found:
-                    raise click.ClickException(f"No Doctolib session in any local browser. {login_hint(self.country)}")
+            elif found:
                 self.source, self._cookie = found
+                self._save_after_success = session_id(found[1]) != session_id(saved or "")
+            elif saved:
+                self.source, self._cookie = "saved", saved
+            else:
+                raise click.ClickException(f"No Doctolib session in any local browser and none saved. "
+                                           f"{login_hint(self.country)}")
         return self._cookie
 
 
@@ -513,7 +655,7 @@ def short_time(iso: str | None) -> str:
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]},
-             epilog="\b\nExamples:\n  doctolib search dentiste --city Paris\n  doctolib slots carla-bodenreider-fb6ba726-70f1-4579-bf3a-e80d5df947c9 --motive urgence\n  doctolib appointments --past")
+             epilog="\b\nExamples:\n  doctolib whoami\n  doctolib search dentiste --city Paris\n  doctolib slots carla-bodenreider-fb6ba726-70f1-4579-bf3a-e80d5df947c9 --motive urgence\n  doctolib appointments --past")
 @click.option("--country", type=click.Choice(sorted(HOSTS)), default=lambda: env_value("DOCTOLIB_COUNTRY") or "fr",
               show_default="fr", help="Which Doctolib site ($DOCTOLIB_COUNTRY).")
 @click.option("--debug", is_flag=True, help="Log HTTP details to stderr.")
@@ -524,15 +666,72 @@ def cli(ctx, country, debug):
     ctx.obj = Doctolib(country)
 
 
+def identity(client: Doctolib) -> dict:
+    """The account holder behind the session, from one call to the patients list."""
+    patients = client.get("/account/master_patients.json", auth=True)
+    main = next((p for p in patients if p.get("kind") == "main"), patients[0] if patients else {})
+    return {"connected": True, "source": client.source, "account": full_name(main), "patients": len(patients)}
+
+
+def render_identity(d: dict) -> None:
+    click.echo(f"connected\t{d['account']}\t{d['patients']} patients\t{d['source']}")
+
+
+@cli.command(epilog="\b\nExamples:\n  doctolib whoami\n  doctolib whoami --json")
+@JSON_OPT
+@click.pass_obj
+def whoami(client: Doctolib, as_json):
+    """The account holder and where the session came from (browser, saved or env)."""
+    emit(identity(client), as_json, render_identity)
+
+
 @cli.command(epilog="\b\nExamples:\n  doctolib connect\n  doctolib connect --json")
 @JSON_OPT
 @click.pass_obj
 def connect(client: Doctolib, as_json):
-    """Check that a signed-in browser holds a live Doctolib session."""
-    patients = client.get("/account/master_patients.json", auth=True)
-    main = next((p for p in patients if p.get("kind") == "main"), patients[0] if patients else {})
-    data = {"connected": True, "source": client.source, "account": full_name(main), "patients": len(patients)}
-    emit(data, as_json, lambda d: click.echo(f"connected\t{d['account']}\t{d['patients']} patients\t{d['source']}"))
+    """Check that a live Doctolib session is available (same as `whoami`)."""
+    emit(identity(client), as_json, render_identity)
+
+
+@cli.command("auth-status", epilog="\b\nExamples:\n  doctolib auth-status\n  doctolib auth-status --json")
+@JSON_OPT
+def auth_status(as_json):
+    """Where the saved session lives: vault, pending or local only (no secrets)."""
+    meta = auth_broker("status") or {"connector": "doctolib", "source": "local" if CONFIG_PATH.exists() else "none",
+                                     "pending": False, "last_sync": None}
+    meta["local"] = CONFIG_PATH.exists()
+    meta["countries"] = sorted((local_config().get("sessions") or {}))
+    if pending_marker().exists():
+        meta.update(source="pending", pending=True)
+    emit(meta, as_json, lambda d: click.echo(f"{d['source']}; pending={d['pending']}; local={d['local']}"))
+
+
+@cli.command("auth-sync", epilog="\b\nExamples:\n  doctolib auth-sync\n  doctolib --country de auth-sync")
+@click.pass_obj
+def auth_sync(client: Doctolib):
+    """Save this Mac's browser session to the vault (or retry a pending sync); exits 3 while pending."""
+    found = next(browser_sessions(client.country), None)
+    if found:
+        client.source, client._cookie = found
+        identity(client)  # proves Doctolib accepts the session before it replaces the saved one
+        cfg = with_session(load_config(), client.country, found[1], found[0])
+    else:
+        cfg = local_config()
+        if not cfg:
+            raise click.ClickException(f"No browser session and no local session to synchronize. "
+                                       f"{expired_hint(client.country)}")
+    if not broker_helper() or not Path(broker_helper()).exists():
+        write_local(cfg)
+        raise click.ClickException("Vault broker `claudine-secret` unavailable; the session is saved locally only.")
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    pending_marker().touch(mode=0o600)
+    write_local(cfg)
+    meta = sync_vault(cfg)
+    if not meta:
+        raise click.ClickException("Vault broker `claudine-secret` failed; the local session is kept, retry later.")
+    click.echo(jsonlib.dumps(meta))
+    if meta.get("pending"):
+        raise click.exceptions.Exit(3)
 
 
 @cli.command(epilog="\b\nExamples:\n  doctolib patients\n  doctolib patients --json")

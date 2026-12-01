@@ -18,9 +18,9 @@ This CLI talks to the JSON API the patient website itself uses:
 - public reads (search, practitioner profile, open slots) need no login;
 - account reads (patients, appointments, documents) reuse the session of a
   signed-in Chromium browser (Chrome, Arc, Brave, Edge, Dia), whose cookie store
-  is decrypted with the macOS keychain key. That session is saved through the
-  shared vault contract (`claudine-secret auth … doctolib`, working copy in
-  ~/.config/doctolib-cli/config.json), so a machine without a browser uses it.
+  is decrypted with the macOS keychain key. That session is saved to
+  ~/.config/doctolib-cli/config.json; `doctolib auth-sync` pushes it to the
+  vault (`claudine-secret auth … doctolib`), so a machine without a browser uses it.
 
 Read-only: it never books or cancels. Downloading a document marks it as read
 on Doctolib, as opening it on the website does.
@@ -268,18 +268,18 @@ def sync_vault(cfg: dict) -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    """Working copy first (marked pending), then a best-effort vault sync."""
+    """Working copy only; the vault is written by `doctolib auth-sync`, the one command that may prompt.
+
+    The pending marker records that the vault lags the working copy, on machines that have a broker.
+    """
+    write_local(cfg)
     helper = broker_helper()
     if helper and Path(helper).exists():
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         pending_marker().touch(mode=0o600)
-    write_local(cfg)
-    if not (helper and Path(helper).exists()):
+        log.warning("Doctolib session saved locally; run `doctolib auth-sync` to push it to the vault.")
+    else:
         pending_marker().unlink(missing_ok=True)  # no vault here: the working copy is the source
-        return
-    meta = sync_vault(cfg)
-    if meta.get("pending") or meta.get("source") != "vault":
-        log.warning("Doctolib session saved locally; vault synchronization is pending (`doctolib auth-sync`).")
 
 
 def with_session(cfg: dict, country: str, cookie: str, source: str) -> dict:

@@ -277,9 +277,14 @@ def browser_client(m, monkeypatch):
     return make
 
 
-def test_new_browser_session_is_saved_to_the_vault(m, broker, browser_client):
+def test_new_browser_session_is_not_pushed_to_the_vault(m, broker, browser_client):
     browser_client().get("/account/master_patients.json", auth=True)
-    assert m.saved_session(broker.saved()[0], "fr") == "_doctolib_session=new"
+    assert broker.saved() == []
+
+
+def test_new_browser_session_is_marked_pending(m, browser_client):
+    browser_client().get("/account/master_patients.json", auth=True)
+    assert m.pending_marker().exists()
 
 
 def test_new_browser_session_is_saved_locally(m, browser_client):
@@ -293,23 +298,35 @@ def test_new_browser_session_keeps_other_countries(m, broker, browser_client):
     assert m.saved_session(m.local_config(), "de") == "_doctolib_session=de"
 
 
-def test_browser_session_equal_to_saved_is_not_resaved(m, broker, browser_client):
+def test_browser_session_equal_to_saved_is_not_resaved(m, monkeypatch, broker, browser_client):
     broker.answers["load"] = {"sessions": {"fr": {"cookie": "_doctolib_session=new; datadome=other"}}}
+    writes = []
+    monkeypatch.setattr(m, "write_local", writes.append)
     browser_client().get("/account/master_patients.json", auth=True)
-    assert broker.saved() == []
+    assert writes == []
 
 
-def test_browser_session_is_saved_once_per_run(m, broker, browser_client):
+def test_browser_session_is_saved_once_per_run(m, monkeypatch, browser_client):
+    writes = []
+    monkeypatch.setattr(m, "write_local", writes.append)
     c = browser_client()
     c.get("/account/master_patients.json", auth=True)
     c.get("/account/master_patients.json", auth=True)
-    assert len(broker.saved()) == 1
+    assert len(writes) == 1
 
 
-def test_rejected_browser_session_is_not_saved(m, broker, browser_client):
+def test_rejected_browser_session_is_not_saved(m, browser_client):
     with pytest.raises(click.ClickException):
         browser_client(401).get("/account/master_patients.json", auth=True)
-    assert broker.saved() == []
+    assert not m.CONFIG_PATH.exists()
+
+
+def test_pending_local_session_is_reused_on_the_next_run(m, monkeypatch, browser_client):
+    browser_client().get("/account/master_patients.json", auth=True)
+    writes = []
+    monkeypatch.setattr(m, "write_local", writes.append)
+    browser_client().get("/account/master_patients.json", auth=True)
+    assert writes == []
 
 
 def test_expired_saved_session_names_auth_sync(m, monkeypatch, broker):
@@ -355,15 +372,21 @@ def test_save_config_is_private(m):
     assert m.CONFIG_PATH.stat().st_mode & 0o777 == 0o600
 
 
-def test_save_config_clears_marker_once_in_vault(m):
+def test_save_config_never_calls_the_broker(m, broker):
     m.save_config(SAVED)
-    assert not m.pending_marker().exists()
+    assert broker.calls == []
 
 
-def test_save_config_keeps_marker_while_vault_pending(m, broker):
-    broker.answers["save"] = {"source": "pending", "pending": True}
+def test_save_config_leaves_marker_for_auth_sync(m):
     m.save_config(SAVED)
     assert m.pending_marker().exists()
+
+
+def test_auth_sync_clears_the_marker_once_in_vault(m, monkeypatch):
+    monkeypatch.setattr(m, "browser_sessions", lambda country: iter(()))
+    m.save_config(SAVED)
+    CliRunner().invoke(m.cli, ["auth-sync"])
+    assert not m.pending_marker().exists()
 
 
 def test_save_config_without_broker_keeps_no_marker(m, monkeypatch):

@@ -19,18 +19,24 @@ its pinned dependencies.
 `search`, `profile`, `slots` and `earliest` need none.
 
 The account commands (`whoami`, `connect`, `patients`, `appointments`,
-`documents`, `download`) take the session, in order, from:
+`documents`, `download`) use `DOCTOLIB_COOKIE` (a full Cookie header) when set,
+else the CLI's own web session, never the browser's:
 
-1. `DOCTOLIB_COOKIE` (a full Cookie header);
-2. a signed-in Chromium browser on the Mac (Chrome, Arc, Brave, Edge, Dia), its
-   cookie store decrypted with the browser's "Safe Storage" keychain key. Once
-   Doctolib accepts a browser session that differs from the saved one, it is
-   saved to the working copy only, marked pending; only `doctolib auth-sync`
-   writes the vault, so ordinary runs never ask for 1Password approval;
-3. the saved session: the vault (`claudine-secret auth load doctolib`, 1Password
-   Document "doctolib-cli config.json"), else the working copy
-   `~/.config/doctolib-cli/config.json` (chmod 600, one session per country).
-   A `config.pending` marker beside it means the vault has not received it yet.
+1. Doctolib sign-in is a Keycloak single sign-on. From a signed-in Chromium
+   browser on the Mac (Chrome, Arc, Brave, Edge, Dia; cookie store decrypted
+   with its "Safe Storage" keychain key) the CLI reads only the SSO cookies
+   (`KEYCLOAK_IDENTITY`, `KEYCLOAK_SESSION`) and follows the website's sign-in
+   redirects with them to get its own `_doctolib_session`. The browser's web
+   session is never read or sent, so using the CLI leaves the browser signed in.
+2. Every Doctolib answer rotates `_doctolib_session`; the CLI keeps the newest
+   values in the working copy `~/.config/doctolib-cli/config.json` (chmod 600,
+   one session per country).
+3. When the web session is refused, the CLI mints a new one once per run, from
+   the browser's SSO cookies, else the saved ones. A new mint marks the working
+   copy pending (`config.pending`); only `doctolib auth-sync` writes the vault
+   (`claudine-secret auth … doctolib`, 1Password Document "doctolib-cli
+   config.json"), so ordinary runs never ask for 1Password approval.
+4. Without a working copy, the session and SSO cookies come from the vault.
 
 This is how a Linux box without a browser reads the account.
 
@@ -38,13 +44,13 @@ This is how a Linux box without a browser reads the account.
   source (`chrome:Default`, `saved`, `env`).
 - `doctolib auth-status [--json]` says where the saved session lives (vault,
   pending, local) and for which countries, without secrets.
-- `doctolib auth-sync` (Mac) takes the browser session, checks Doctolib accepts
-  it, saves it and pushes it to the vault; it exits 3 while the vault write is
+- `doctolib auth-sync` (Mac) mints a session from the browser's sign-in, checks
+  Doctolib accepts it, saves it and pushes it to the vault; it exits 3 while the vault write is
   pending (1Password approval). Without a browser session it retries the
   pending push of the working copy.
 - On `No Doctolib session` or `401` on the Mac, ask the user to sign in at
   https://www.doctolib.fr in their browser, then retry once. On a box (source
-  `saved`), the saved session expired: the user signs in on the Mac's browser,
+  `saved`), the saved sign-in (SSO) expired: the user signs in on the Mac's browser,
   then runs `doctolib auth-sync` there. Do not loop.
 - `DOCTOLIB_VAULT=off` keeps the session in the working copy only (no broker
   call).

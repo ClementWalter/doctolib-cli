@@ -13,7 +13,8 @@ practitioner's visit motives, open slots, and a ranking by earliest slot.
 
 Doctolib has no public API (its Partner API is for medical software vendors).
 This tool uses the JSON API behind the patient website. Account commands reuse
-the session of your signed-in browser and save it (chmod 600) in
+the sign-in of your browser (its single sign-on cookies) to open their own
+Doctolib session, so your browser stays signed in, and save it (chmod 600) in
 `~/.config/doctolib-cli/config.json`. `doctolib auth-sync` pushes it to your
 1Password vault through `claudine-secret` when it is installed, so a machine
 without a browser (a Linux box) can use it; `doctolib auth-status` shows where

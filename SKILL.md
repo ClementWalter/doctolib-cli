@@ -25,7 +25,8 @@ The account commands (`whoami`, `connect`, `patients`, `appointments`,
 2. a signed-in Chromium browser on the Mac (Chrome, Arc, Brave, Edge, Dia), its
    cookie store decrypted with the browser's "Safe Storage" keychain key. Once
    Doctolib accepts a browser session that differs from the saved one, it is
-   saved through the vault contract;
+   saved to the working copy only, marked pending; only `doctolib auth-sync`
+   writes the vault, so ordinary runs never ask for 1Password approval;
 3. the saved session: the vault (`claudine-secret auth load doctolib`, 1Password
    Document "doctolib-cli config.json"), else the working copy
    `~/.config/doctolib-cli/config.json` (chmod 600, one session per country).

@@ -20,6 +20,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import logging
 import sqlite3
 import sys
 from datetime import date
@@ -565,6 +566,14 @@ def test_auth_sync_mints_from_the_browser_sso(minted, sync_with_browser):
 
 def test_auth_sync_output_has_no_cookie(sync_with_browser):
     assert "minted" not in sync_with_browser.output
+
+
+@pytest.mark.parametrize("param", ["code", "state", "session_state", "nonce"])
+def test_debug_log_masks_oauth_params(m, param):
+    record = logging.LogRecord("urllib3", logging.DEBUG, "", 0, '"GET /cb?%s=secret-value&x=1 HTTP/1.1" %s',
+                               (param, 302), None)
+    m.RedactOAuth().filter(record)
+    assert "secret-value" not in record.getMessage()
 
 
 def test_cookie_prefers_env(m, monkeypatch):

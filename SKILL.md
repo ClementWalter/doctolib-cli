@@ -28,9 +28,12 @@ else the CLI's own web session, never the browser's:
    (`KEYCLOAK_IDENTITY`, `KEYCLOAK_SESSION`) and follows the website's sign-in
    redirects with them to get its own `_doctolib_session`. The browser's web
    session is never read or sent, so using the CLI leaves the browser signed in.
-2. Every Doctolib answer rotates `_doctolib_session`; the CLI keeps the newest
-   values in the working copy `~/.config/doctolib-cli/config.json` (chmod 600,
-   one session per country).
+2. What authenticates the account API is `_doctolib_idp_access_token`, a
+   Keycloak token valid 10 minutes (measured: 200 until 10 min after sign-in,
+   then 401); the browser renews it while a tab is open. Every answer also
+   rotates `_doctolib_session`, harmlessly: superseded values keep working. The
+   CLI keeps the newest cookies in the working copy
+   `~/.config/doctolib-cli/config.json` (chmod 600, one session per country).
 3. When the web session is refused, the CLI mints a new one once per run, from
    the browser's SSO cookies, else the saved ones. A new mint marks the working
    copy pending (`config.pending`); only `doctolib auth-sync` writes the vault
@@ -145,4 +148,8 @@ doctolib download <doc-id> -o ordonnance.pdf --json     # [{"id", "path", "bytes
 - Measured (2026-12, Scaleway datacenter IP, no cookie): `search` succeeds and
   `/account/master_patients.json` answers 401 (served by Cloudflare), not 403,
   so the account API is not shield-blocked from a server before the session is
-  checked. A saved session's acceptance from a server IP is not yet measured.
+  checked. With a saved session the box reads the account, and renews an
+  expired one through the saved SSO cookies, from that IP too (measured
+  2026-12-01).
+- `--debug` logs every request line; OAuth `code`, `state`, `session_state`
+  and `nonce` values are masked.
